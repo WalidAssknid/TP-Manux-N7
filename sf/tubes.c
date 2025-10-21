@@ -2,6 +2,23 @@
  * @file sf/tube.c
  * @brief Une implantation des tubes de communication
  *
+ * Modifications pour le TP de synchronisation :
+ * - Ajout d'une exclusion mutuelle et de deux conditions (non_vide, non_plein)
+ *   dans la structure Tube pour protéger l'accès concurrent.
+ * - Initialisation des primitives dans sys_tube().
+ * - Protection des opérations tubeOuvrir, tubeFermer, tubeLire, tubeEcrire
+ *   via exclusionMutuelleEntrer/Sortir et conditionAttendre/conditionDiffuser.
+ * - Gestion du flag O_NONBLOCK : si présent, lecture/écriture non bloquantes
+ *   retournent immédiatement si aucune donnée / aucune place.
+ *
+ * Etapes réalisées :
+ * 1) Analyse des headers (atomique.h, fichier.h) - DONE
+ * 2) Modification de la structure Tube - DONE
+ * 3) Initialisation des primitives dans sys_tube - DONE
+ * 4) Protection des ouvertures/fermetures - DONE
+ * 5) Implémentation lecture/écriture bloquantes/non-blocantes - DONE
+ * 6) Compilation et tests basiques - IN_PROGRESS
+ *
  * Un tube va être mis en oeuvre par un buffer mémoire dans lequel
  * seront écrites/lues les données.
  *
@@ -41,6 +58,9 @@ typedef struct _tube {
 
    int nbEcrivains;
    int nbLecteurs;
+   ExclusionMutuelle em;   //< Protection de la structure du tube
+   Condition non_vide;     //< Condition pour lecteurs (attendent des données)
+   Condition non_plein;    //< Condition pour écrivains (attendent de la place)
   
 } Tube;
 
@@ -50,13 +70,17 @@ typedef struct _tube {
 int tubeOuvrir(INoeud * iNoeud, Fichier * f, uint16_t fanions, uint16_t mode)
 {
    Tube * tube = (Tube *) f->iNoeud->prive;
-   
+
+   if (tube == NULL) return -EINVAL;
+
+   exclusionMutuelleEntrer(&tube->em);
    if (fanions & O_RDONLY) {
       tube->nbLecteurs++;
    }
    if (fanions & O_WRONLY) {
       tube->nbEcrivains++;
    }
+   exclusionMutuelleSortir(&tube->em);
 
    f->prive = NULL;
 
@@ -71,13 +95,25 @@ int tubeFermer(Fichier * f)
 
    printk_debug(DBG_KERNEL_TUBE, "in\n");
    Tube * tube = (Tube *) f->iNoeud->prive;
-   
+
+   if (tube == NULL) return -EINVAL;
+
+   exclusionMutuelleEntrer(&tube->em);
    if (f->fanions & O_RDONLY) {
       tube->nbLecteurs--;
+      /* Si on a réduit le nombre de lecteurs à 0, signaler les écrivains */
+      if (tube->nbLecteurs == 0) {
+         conditionDiffuser(&tube->non_plein);
+      }
    }
    if (f->fanions & O_WRONLY) {
       tube->nbEcrivains--;
+      /* Si plus d'écrivains, signaler les lecteurs (EOF) */
+      if (tube->nbEcrivains == 0) {
+         conditionDiffuser(&tube->non_vide);
+      }
    }
+   exclusionMutuelleSortir(&tube->em);
 
    return ESUCCES;
 }
@@ -99,10 +135,24 @@ size_t tubeEcrire(Fichier * f, void * buffer, size_t nbOctets)
    }
    tube = f->iNoeud->prive;
 
+   /* Protège l'accès au tube */
+   exclusionMutuelleEntrer(&tube->em);
+
    // On fait une boucle, car il est possible que l'on doive écrire en
    // deux fois si on est proche de la fin du tableau qui contient les
    // données.
    do {
+      /* Si le buffer est plein et qu'on n'a pas demandé O_NONBLOCK, attendre */
+      while ((tube->taille == MANUX_TUBE_CAPACITE) && !(f->fanions & O_NONBLOCK)) {
+         /* Attendre que de la place soit libérée */
+         conditionAttendre(&tube->non_plein, &tube->em);
+      }
+
+      /* Si non bloquant et plein -> sortir */
+      if ((tube->taille == MANUX_TUBE_CAPACITE) && (f->fanions & O_NONBLOCK)) {
+         break;
+      }
+
       // On n'écrit ni plus que ce qui est demandé, ni plus que ce
       // qu'on peut
       n = MIN(nbOctets - nbOctetsEcrits, MANUX_TUBE_CAPACITE - tube->taille);
@@ -122,7 +172,14 @@ size_t tubeEcrire(Fichier * f, void * buffer, size_t nbOctets)
       nbOctetsEcrits += n;
    } while (n > 0);
 
+   /* Après écriture, signaler qu'il y a des données disponibles */
+   if (nbOctetsEcrits > 0) {
+      conditionDiffuser(&tube->non_vide);
+   }
+
    printk_debug(DBG_KERNEL_TUBE, "out\n");
+
+   exclusionMutuelleSortir(&tube->em);
 
    return nbOctetsEcrits;  
 }
@@ -143,7 +200,23 @@ size_t tubeLire(Fichier * f, void * buffer, size_t nbOctets)
    }
    tube = f->iNoeud->prive;
 
+   exclusionMutuelleEntrer(&tube->em);
+
    do {
+      /* Si on est vide et non bloquant, retourner 0 */
+      while ((tube->taille == 0) && !(f->fanions & O_NONBLOCK)) {
+         /* Si aucun écrivain n'existe plus, retourner EOF (0) */
+         if (tube->nbEcrivains == 0) {
+            exclusionMutuelleSortir(&tube->em);
+            return 0;
+         }
+         conditionAttendre(&tube->non_vide, &tube->em);
+      }
+
+      if ((tube->taille == 0) && (f->fanions & O_NONBLOCK)) {
+         break;
+      }
+
       // A partir de quel octet peut-on lire ?
       indicePremier = (tube->indiceProchain + MANUX_TUBE_CAPACITE - tube->taille)
 	%MANUX_TUBE_CAPACITE;
@@ -169,7 +242,14 @@ size_t tubeLire(Fichier * f, void * buffer, size_t nbOctets)
       nbOctetsLus += n;
    } while (n > 0);
 
+   /* Après lecture, signaler qu'il y a de la place pour écrire */
+   if (nbOctetsLus > 0) {
+      conditionDiffuser(&tube->non_plein);
+   }
+
    printk_debug(DBG_KERNEL_TUBE, "out\n");
+
+   exclusionMutuelleSortir(&tube->em);
 
    return nbOctetsLus;  
 }
@@ -215,6 +295,13 @@ int sys_tube(ParametreAS as, int * fds)
    // Initialisation des compteurs
    tube->taille = 0;
    tube->indiceProchain = 0;
+   tube->nbEcrivains = 0;
+   tube->nbLecteurs = 0;
+
+   /* Initialisation des primitives de synchronisation */
+   exclusionMutuelleInitialiser(&tube->em);
+   conditionInitialiser(&tube->non_vide);
+   conditionInitialiser(&tube->non_plein);
 
    // Création de l'iNoeud qui décrit le tube dans le système
    iNoeud = iNoeudCreer(tube, &tubeMethodesFichier);
